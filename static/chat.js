@@ -1,5 +1,5 @@
 "use strict";
-/* chat.js — remote chat with one running Claude Code session.
+/* chat.js — remote chat with one running code assistant session.
    Read: poll /api/chat (incremental, by transcript byte offset).
    Write: /api/chat/send types into the live terminal; the message then echoes
    back from the transcript like any typed prompt, which confirms delivery. */
@@ -13,6 +13,8 @@ const state = {
   pending: [],           // optimistic sends awaiting transcript echo
   active: false,
   activity: null,
+  providerLabel: "session",
+  capabilities: {},
   firstLoad: true,
   polling: false,
 };
@@ -100,18 +102,28 @@ function matchPending(text) {
 
 function setStatus(active, activity) {
   state.active = active; state.activity = activity;
+  const caps = state.capabilities || {};
   const st = $("#cstatus"), lbl = $("#cstatelabel"), dot = st.querySelector(".dot");
   const act = active ? (activity || "active") : "inactive";
+  const readOnly = caps.send === false;
   st.className = "cstatus " + act;
   dot.className = "dot " + ({ working: "live", waiting: "wait", active: "live", inactive: "idle" }[act]);
-  lbl.textContent = { working: "working", waiting: "waiting for you",
-                      active: "running", inactive: "not running" }[act];
+  lbl.textContent = readOnly ? "read-only" :
+    { working: "working", waiting: "waiting for you",
+      active: "running", inactive: "not running" }[act];
   $("#typing").classList.toggle("hidden", act !== "working");
-  $("#deadbar").classList.toggle("hidden", active);
-  $("#box").disabled = !active;
-  $("#send").disabled = !active;
-  if (!active) $("#box").placeholder = "Resume the session to chat…";
-  else $("#box").placeholder = "Message this Claude…";
+  $("#deadbar").classList.toggle("hidden", active && !readOnly);
+  $("#deadbar span").textContent = readOnly
+    ? `${state.providerLabel} transcripts are read-only here. Remote sending is not supported for this provider.`
+    : "This session isn't running.";
+  $("#resumeBtn").disabled = caps.resume === false;
+  $("#resumeBtn").classList.toggle("hidden", caps.resume === false || readOnly);
+  $("#inputbar").classList.toggle("readonly", readOnly);
+  $("#box").disabled = !active || readOnly;
+  $("#send").disabled = !active || readOnly;
+  if (readOnly) $("#box").placeholder = `Read-only ${state.providerLabel} transcript`;
+  else if (!active) $("#box").placeholder = "Resume the session to chat…";
+  else $("#box").placeholder = "Message this " + state.providerLabel + "…";
 }
 
 // ------------------------------------------------------------- polling
@@ -123,9 +135,14 @@ async function poll() {
     if (r.status === 401) { location.reload(); return; }
     if (!r.ok) return;
     const data = await r.json();
+    state.providerLabel = data.provider_label || "session";
+    state.capabilities = data.capabilities || {};
+    const badge = $("#providerBadge");
+    badge.textContent = state.providerLabel;
+    badge.className = "provider provider-" + (data.provider || "session");
     $("#ctitle").textContent = data.title || "(untitled session)";
     $("#cproj").textContent = data.project || data.cwd || "";
-    document.title = (data.title || "Chat") + " · Claude Code";
+    document.title = (data.title || "Chat") + " · " + state.providerLabel;
     if (data.truncated) $("#histnote").classList.remove("hidden");
 
     const stick = nearBottom() || state.firstLoad;

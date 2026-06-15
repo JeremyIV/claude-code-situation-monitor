@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-server.py — local web server for the Claude Code Situation Monitor.
+server.py — local web server for the Code Situation Monitor.
 
 Serves a single-page UI plus a small JSON API:
 
@@ -16,8 +16,8 @@ Serves a single-page UI plus a small JSON API:
   POST /api/refresh      force a reindex
 
 Defaults to localhost with no auth. For remote access (e.g. over Tailscale),
-put a secret in ~/.claude/situation-monitor/token (or CSM_TOKEN) and every
-request must present it — see REMOTE.md. Python stdlib only.
+put a secret in CSM_STATE_DIR/token (or CSM_TOKEN) and every request must
+present it — see REMOTE.md. Python stdlib only.
 """
 
 import hmac
@@ -31,12 +31,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 import sessions
-import liveness
 import windows
 import bridge
 import keywords as kw
 import agentic
 import claude_cli
+import config
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(HERE, "static")
@@ -44,8 +44,7 @@ PORT = int(os.environ.get("CSM_PORT", "8787"))
 HOST = os.environ.get("CSM_HOST", "127.0.0.1")
 ENRICH_LIMIT = int(os.environ.get("CSM_ENRICH_LIMIT", "50"))
 
-TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".claude",
-                          "situation-monitor", "token")
+TOKEN_FILE = os.path.join(config.STATE_DIR, "token")
 
 
 def _load_token():
@@ -77,7 +76,7 @@ def live_map():
     with _live_lock:
         if now - _live_cache["at"] < LIVE_TTL:
             return _live_cache["data"]
-    data = liveness.active_sessions(INDEX.all())
+    data = sessions.active_sessions(INDEX.all())
     with _live_lock:
         _live_cache["at"] = time.time()
         _live_cache["data"] = data
@@ -99,20 +98,38 @@ def session_view(meta, active):
         meta.get("git_branch", "") or "", meta.get("slug", "") or "",
         (meta.get("first_prompt") or "")[:400],
         (meta.get("last_prompt") or "")[:300],
+        (meta.get("preview") or "")[:300],
+        meta.get("source") or "",
+        meta.get("thread_source") or "",
+        meta.get("model_provider") or "",
+        meta.get("model") or "",
         " ".join(pool),
+        meta.get("provider_label") or meta.get("provider") or "",
     ])).lower()[:1800]
     return {
         "id": meta["session_id"],
+        "raw_id": meta.get("raw_session_id"),
+        "provider": meta.get("provider") or "claude",
+        "provider_label": meta.get("provider_label") or "Claude",
+        "capabilities": sessions.capabilities_for_meta(meta),
         "title": meta.get("title"),
         "project": meta.get("project"),
         "cwd": meta.get("cwd"),
         "branch": meta.get("git_branch"),
+        "created": meta.get("created"),
         "updated": meta.get("updated"),
         "messages": meta.get("messages", 0),
         "active": info is not None,
         # "working" (generating) | "waiting" (awaiting your prompt) | None (running,
         # but we couldn't read the terminal title). Only meaningful when active.
         "activity": info.get("activity") if info else None,
+        "archived": bool(meta.get("archived")),
+        "source": meta.get("source"),
+        "thread_source": meta.get("thread_source"),
+        "model_provider": meta.get("model_provider"),
+        "model": meta.get("model"),
+        "reasoning_effort": meta.get("reasoning_effort"),
+        "preview": (meta.get("preview") or "")[:280],
         "first_prompt": (meta.get("first_prompt") or "")[:280],
         "last_prompt": (meta.get("last_prompt") or "")[:200],
         "keywords": pool,
@@ -201,6 +218,10 @@ def sessions_payload():
         "stats": usage_stats(metas),
         "generated_at": time.time(),
     }
+
+
+def session_capability(meta, name):
+    return bool(sessions.capabilities_for_meta(meta).get(name))
 
 
 # --------------------------------------------------------------------------- #
@@ -297,18 +318,34 @@ class Handler(BaseHTTPRequestHandler):
             meta = INDEX.get(sid)
             if not meta:
                 return self._send(404, {"error": "unknown session"})
-            path = bridge.transcript_path(meta)
-            if not path:
+            out = sessions.read_chat(meta, offset)
+            if out is None:
                 return self._send(404, {"error": "transcript not found"})
-            out = bridge.read_chat(path, offset)
-            info = live_map().get(sid)
+            resolved_sid = meta["session_id"]
+            info = live_map().get(resolved_sid)
             out.update({
-                "session_id": sid,
+                "session_id": resolved_sid,
+                "raw_id": meta.get("raw_session_id"),
+                "provider": meta.get("provider") or "claude",
+                "provider_label": meta.get("provider_label") or "Claude",
+                "capabilities": sessions.capabilities_for_meta(meta),
                 "title": meta.get("title"),
                 "project": meta.get("project"),
                 "cwd": meta.get("cwd"),
+                "branch": meta.get("git_branch"),
+                "created": meta.get("created"),
+                "updated": meta.get("updated"),
                 "active": info is not None,
                 "activity": info.get("activity") if info else None,
+                "archived": bool(meta.get("archived")),
+                "source": meta.get("source"),
+                "thread_source": meta.get("thread_source"),
+                "model_provider": meta.get("model_provider"),
+                "model": meta.get("model"),
+                "reasoning_effort": meta.get("reasoning_effort"),
+                "preview": (meta.get("preview") or "")[:280],
+                "first_prompt": (meta.get("first_prompt") or "")[:280],
+                "last_prompt": (meta.get("last_prompt") or "")[:200],
             })
             return self._send(200, out)
         return self._send(404, {"error": "not found"})
@@ -336,7 +373,13 @@ class Handler(BaseHTTPRequestHandler):
             text = (data.get("text") or "").strip()
             if not text:
                 return self._send(400, {"ok": False, "detail": "empty message"})
-            info = live_map().get(sid)
+            meta = INDEX.get(sid)
+            if not meta:
+                return self._send(404, {"ok": False, "detail": "unknown session"})
+            if not session_capability(meta, "send"):
+                return self._send(409, {"ok": False, "unsupported": True,
+                                        "detail": "session provider does not support remote send"})
+            info = live_map().get(meta["session_id"])
             if not info:
                 # not running: the phone UI offers Resume (which opens a fresh
                 # terminal on the laptop) and retries once it's live
@@ -347,14 +390,19 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/focus":
             sid = data.get("session_id")
+            meta = INDEX.get(sid)
+            if not meta:
+                return self._send(404, {"ok": False, "detail": "unknown session"})
+            if not session_capability(meta, "focus"):
+                return self._send(409, {"ok": False, "unsupported": True,
+                                        "detail": "session provider does not support focus"})
             active = live_map()
-            info = active.get(sid)
+            info = active.get(meta["session_id"])
             if not info:
                 return self._send(409, {"ok": False, "detail": "session is no longer active"})
-            meta = INDEX.get(sid)
             # pass stable identifiers (session id + title) so the window match
             # doesn't depend on the volatile, animated terminal title.
-            info = {**info, "session_id": sid,
+            info = {**info, "session_id": meta["session_id"],
                     "title": (meta or {}).get("title")}
             return self._send(200, windows.focus_session(info))
 
@@ -363,9 +411,16 @@ class Handler(BaseHTTPRequestHandler):
             meta = INDEX.get(sid)
             if not meta:
                 return self._send(404, {"ok": False, "detail": "unknown session"})
+            if not session_capability(meta, "resume"):
+                return self._send(409, {"ok": False, "unsupported": True,
+                                        "detail": "session provider does not support resume"})
+            dangerous_resume = (
+                bool(data.get("dangerously"))
+                and (meta.get("provider") or "claude") == "claude"
+            )
             res = windows.resume_session(
                 meta,
-                dangerously=bool(data.get("dangerously")),
+                dangerously=dangerous_resume,
                 name=data.get("name"),
             )
             # the new window won't show as active until it writes to its log;
@@ -433,7 +488,7 @@ def main():
         sys.stderr.write(
             "[csm] *** WARNING: bound to %s with NO access token. Anyone who "
             "can reach this port can read transcripts and type into your "
-            "Claude sessions. Set one:  openssl rand -hex 32 > %s\n"
+            "send-capable sessions. Set one:  openssl rand -hex 32 > %s\n"
             % (HOST, TOKEN_FILE))
     try:
         httpd.serve_forever()
