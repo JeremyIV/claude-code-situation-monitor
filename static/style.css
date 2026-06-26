@@ -104,6 +104,7 @@ tr.state-waiting .status{color:var(--wait);}
   display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden;}
 .metaline{color:var(--muted);font-size:12px;margin-top:3px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;}
 .metaline .sep{color:var(--faint);}
+.metaline .recap{color:var(--accent);font-style:italic;}
 .reason{color:var(--accent);font-size:12px;margin-top:3px;font-style:italic;
   display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden;}
 mark{background:rgba(217,119,87,.28);color:#ffd9c7;border-radius:3px;padding:0 1px;}

@@ -14,6 +14,7 @@ assign the N newest sessions in that cwd to them (best effort).
 Returns a map: session_id -> {"pid", "tty", "cwd"}.
 """
 
+import re
 import subprocess
 
 
@@ -25,8 +26,25 @@ def _run(cmd, timeout=4):
         return ""
 
 
+# A resumed session names its own id on the command line: `claude --resume <id>`
+# (also `-r <id>`, or `--session-id <id>` for a pinned fresh start). That id is
+# the session's jsonl name — globally unique, so it links a process to its
+# session with zero guessing. We grab it straight from `ps`.
+_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_SID_RE = re.compile(r"(?:--resume|--session-id|-r)[=\s]+(" + _UUID + r")")
+
+
+def _sid_from_command(cmd):
+    m = _SID_RE.search(cmd or "")
+    return m.group(1) if m else None
+
+
 def live_claude_procs():
-    """List interactive claude processes: [{pid, tty, command}]."""
+    """List interactive claude processes: [{pid, tty, command, sid}].
+
+    `sid` is the session id parsed from the command line (`--resume <id>`), or
+    None for a fresh `claude` that wasn't resumed.
+    """
     out = _run(["ps", "-Axo", "pid,tty,comm,command"])
     procs = []
     for ln in out.splitlines()[1:]:
@@ -37,7 +55,8 @@ def live_claude_procs():
         # the launcher binary reports comm == "claude"; require a real tty so we
         # skip headless `claude -p` helpers (those have tty "??").
         if comm == "claude" and tty not in ("??", "?", "-"):
-            procs.append({"pid": pid, "tty": tty, "command": cmd})
+            procs.append({"pid": pid, "tty": tty, "command": cmd,
+                          "sid": _sid_from_command(cmd)})
     return procs
 
 
@@ -145,15 +164,17 @@ def active_sessions(metas):
     {session_id: {"pid", "tty", "cwd", "activity"}} for sessions with a live
     process.
 
-    Two signals connect a live process to a session:
+    Three signals connect a live process to a session, strongest first:
+      • the command line — a resumed `claude --resume <id>` names its own
+        session id, which is globally unique (authoritative, no guessing), then
       • the terminal tab title — it carries the session's own aiTitle, so it
-        names the session exactly (used first; survives shared directories), and
-      • the working directory — a fallback when the title can't be read (a
-        non-Terminal terminal) or doesn't match.
+        names the session (used for fresh sessions that weren't resumed), then
+      • the working directory — a last-resort fallback when the title can't be
+        read (a non-Terminal terminal) or doesn't match.
 
-    Tab titles are the reliable signal: when several sessions share one cwd,
-    cwd+mtime alone can't tell which terminal runs which session, so "focus"
-    could land on the wrong window. Matching on the title fixes that.
+    The command line is what makes "focus" reliable: a fresh-but-untitled tab
+    or a drifted/truncated title used to fall through to "newest session in this
+    cwd", which silently bound a process to an unrelated same-directory session.
     """
     procs = live_claude_procs()
     if not procs:
@@ -164,6 +185,8 @@ def active_sessions(metas):
 
     tabs = terminal_tabs()                       # tty -> raw title
     tty_activity = {tty: _classify_glyph(t) for tty, t in tabs.items()}
+
+    by_id = {m["session_id"]: m for m in metas}
 
     # sessions per cwd, newest first (for the cwd fallback)
     sessions_by_cwd = {}
@@ -186,11 +209,21 @@ def active_sessions(metas):
         }
         claimed_sessions.add(meta["session_id"])
 
-    # Pass 1 — match each process to the session named in its terminal tab title.
-    # Restrict candidates to the proc's own cwd so two same-named sessions in
-    # different directories can't cross-match.
-    unmatched = []
+    # Pass 0 — authoritative: the process command line names its own session id
+    # (`claude --resume <id>`). A globally-unique match, so no title/cwd guessing.
+    remaining = []
     for proc in procs:
+        meta = by_id.get(proc.get("sid"))
+        if meta and meta["session_id"] not in claimed_sessions:
+            _record(meta, proc)
+        else:
+            remaining.append(proc)
+
+    # Pass 1 — match each remaining (un-resumed) process to the session named in
+    # its terminal tab title. Restrict candidates to the proc's own cwd so two
+    # same-named sessions in different directories can't cross-match.
+    unmatched = []
+    for proc in remaining:
         text = _strip_glyph(tabs.get(proc["tty"], ""))
         hits = [m for m in sessions_by_cwd.get(proc["cwd"], [])
                 if m["session_id"] not in claimed_sessions

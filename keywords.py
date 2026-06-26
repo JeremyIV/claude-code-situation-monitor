@@ -62,18 +62,26 @@ def heuristic_keywords(meta, limit=24):
     return [w for w, _ in ranked[:limit]]
 
 
-def build_digest(meta, max_chars=1600):
-    """Compact text describing the session for the AI keyword prompt."""
+def build_digest(meta, max_chars=2000):
+    """Compact text describing the session for the AI enrichment prompt.
+
+    Framed as *how it started* vs *where it is now* so the model can notice when
+    the conversation's purpose has drifted and describe the current focus."""
     lines = [
         "Title: " + (meta.get("title") or ""),
         "Project: " + (meta.get("project") or ""),
         "Branch: " + (meta.get("git_branch") or ""),
     ]
     if meta.get("first_prompt"):
-        lines.append("Opening request: " + meta["first_prompt"][:500])
-    for i, s in enumerate(meta.get("samples", [])[1:5], 1):
-        lines.append("Later message %d: %s" % (i, s[:250]))
-    if meta.get("last_prompt"):
+        lines.append("How it started — opening request: " + meta["first_prompt"][:500])
+    for i, s in enumerate(meta.get("samples", [])[1:4], 1):
+        lines.append("Early message %d: %s" % (i, s[:200]))
+    recent = meta.get("recent_prompts") or []
+    if recent:
+        lines.append("Where it is now — most recent requests:")
+        for s in recent[-4:]:
+            lines.append("  - " + s[:250])
+    elif meta.get("last_prompt"):
         lines.append("Last request: " + meta["last_prompt"][:300])
     return "\n".join(lines)[:max_chars]
 
@@ -105,8 +113,29 @@ def ai_keywords(meta, model=MODEL_KEYWORDS, timeout=60):
     return kws[:20] or None
 
 
+# Re-enrichment trigger: a session that already has keywords is refreshed once
+# its conversation has grown by DRIFT_TURNS new user turns since we last looked.
+# Drift is measured in *your* prompts — the real signal that the topic may have
+# moved — so tool chatter and assistant turns don't count. A flat threshold is
+# deliberate: 8 substantive new prompts is real drift whether the session was 6
+# turns or 200, and one cheap haiku refresh per 8 prompts never thrashes.
+DRIFT_TURNS = 8
+
+
+def needs_enrich(meta):
+    """Should this session be (re)enriched on the next pass?"""
+    if not (meta.get("first_prompt") or meta.get("ai_title")):
+        return False                      # nothing to summarize yet
+    enr = meta.get("ai_enriched")
+    if not enr or not meta.get("ai_keywords"):
+        return True                       # never enriched
+    grew = meta.get("user_turns", 0) - enr.get("turns", 0)
+    return grew >= DRIFT_TURNS
+
+
 class KeywordEnricher:
-    """Background worker: fills in AI keywords for sessions that lack them."""
+    """Background worker: generates an AI description + keyword pool for each
+    session, and *refreshes* them when the conversation drifts (see needs_enrich)."""
 
     def __init__(self, index, limit=40, model=MODEL_KEYWORDS):
         self.index = index
@@ -129,11 +158,11 @@ class KeywordEnricher:
     def _run(self):
         self.status["running"] = True
         try:
-            # newest sessions first — most likely to be searched
+            # newest sessions first — most likely to be searched, and the most
+            # likely to have just drifted
             metas = sessions.by_recency(self.index.all())
-            todo = [m for m in metas if not m.get("ai_keywords")
-                    and self._fails.get(m["session_id"], 0) < 3
-                    and (m.get("first_prompt") or m.get("ai_title"))]
+            todo = [m for m in metas if needs_enrich(m)
+                    and self._fails.get(m["session_id"], 0) < 3]
             todo = todo[: self.limit]
             self.status["pending"] = len(todo)
             done = 0
@@ -146,7 +175,8 @@ class KeywordEnricher:
                     break
                 kws = ai_keywords(m, model=self.model)
                 if kws:
-                    self.index.set_ai_keywords(m["session_id"], kws)
+                    self.index.set_enrichment(
+                        m["session_id"], kws, m.get("user_turns", 0))
                     self._fails.pop(m["session_id"], None)
                 else:
                     self._fails[m["session_id"]] = self._fails.get(m["session_id"], 0) + 1

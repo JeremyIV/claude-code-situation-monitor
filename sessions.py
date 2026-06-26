@@ -27,7 +27,7 @@ PROJECTS_DIR = os.path.join(HOME, ".claude", "projects")
 STATE_DIR = os.path.join(HOME, ".claude", "situation-monitor")
 CACHE_PATH = os.path.join(STATE_DIR, "sessions-cache.json")
 # bump when the parsed-meta shape changes, to invalidate stale on-disk caches
-CACHE_VERSION = 3
+CACHE_VERSION = 5
 
 # Lines above this size are almost always heavy assistant turns or tool
 # results (big content / base64). We avoid json-parsing them unless we still
@@ -108,6 +108,26 @@ def _looks_like_real_prompt(text):
     return True
 
 
+# When a conversation is compacted, Claude Code injects a `user` message flagged
+# isCompactSummary whose body is the auto-generated continuation summary — what
+# the user calls the "recap". It opens with a fixed preamble and a "Summary:"
+# header; we peel those (and the boilerplate "Primary Request" scaffolding) so
+# what's left starts at the actual substance.
+_RECAP_PREAMBLE = "This session is being continued from a previous conversation"
+
+
+def _clean_recap(text, max_chars=1600):
+    t = (text or "").strip()
+    if t.startswith(_RECAP_PREAMBLE):
+        i = t.find("Summary:")
+        if i != -1:
+            t = t[i + len("Summary:"):].strip()
+    t = re.sub(r"^\d+\.\s*Primary Request[^\n:]*:\s*", "", t, flags=re.I)
+    t = re.sub(r"^[-*•]\s*", "", t)
+    t = t.replace("**", "").replace("`", "")     # drop light markdown emphasis
+    return t[:max_chars].strip()
+
+
 def _project_label(cwd, fallback_dir):
     """Friendly project name: last two path components of the cwd."""
     if cwd:
@@ -140,7 +160,9 @@ def parse_session(path):
     first_ts = None
     n_user = 0
     n_assistant = 0
-    samples = []           # a few real user prompts, for AI keywords / digest
+    samples = []           # the FIRST few real user prompts (how it started)
+    recent_prompts = []    # the LAST few real user prompts (where it is now)
+    recap = None           # latest compact-summary ("recap"), if any
     have_meta = False      # captured cwd/slug/branch/first_ts yet?
     usage_by_day = {}      # "YYYY-MM-DD" -> [input, output, cache_creation, cache_read]
     user_by_day = {}       # "YYYY-MM-DD" -> count of prompts you sent that day
@@ -212,6 +234,13 @@ def parse_session(path):
                     continue              # already counted via regex above
 
                 if t == "user":
+                    # the compaction recap: capture it (latest wins) but don't
+                    # count it as one of your prompts
+                    if o.get("isCompactSummary"):
+                        rtext = _text_from_message(o.get("message"))
+                        if rtext:
+                            recap = _clean_recap(rtext)
+                        continue
                     if o.get("isMeta") or o.get("isSidechain") or o.get("isVisibleInTranscriptOnly"):
                         continue
                     if o.get("toolUseResult") is not None:
@@ -226,6 +255,11 @@ def parse_session(path):
                             first_prompt = text
                         if len(samples) < 6:
                             samples.append(text[:400])
+                        # rolling tail of the most recent prompts, so the AI
+                        # enricher can see where the conversation has drifted to
+                        recent_prompts.append(text[:400])
+                        if len(recent_prompts) > 5:
+                            recent_prompts.pop(0)
                     continue
     except OSError:
         return None
@@ -244,7 +278,9 @@ def parse_session(path):
         "ai_title": ai_title,
         "first_prompt": first_prompt,
         "last_prompt": last_prompt,
+        "recap": recap,
         "samples": samples,
+        "recent_prompts": recent_prompts,
         "messages": n_assistant,
         "user_turns": n_user,
         "created": first_ts,
@@ -252,8 +288,9 @@ def parse_session(path):
         "size": st.st_size,
         "usage_by_day": usage_by_day,
         "user_by_day": user_by_day,
-        # filled in later by other modules / cache:
-        "ai_keywords": None,
+        # filled in later by the background enricher / cache:
+        "ai_keywords": None,    # searchable keyword pool (refreshed on drift)
+        "ai_enriched": None,    # {"at": epoch, "turns": user_turns} signature
     }
 
 
@@ -338,10 +375,14 @@ class SessionIndex:
                 meta = parse_session(path)
                 if meta is None:
                     continue
-                # carry forward AI keywords if we had them for this session
+                # carry forward AI enrichment (keywords / summary / signature)
+                # across reparses — it's expensive to regenerate and the
+                # enricher decides on its own when drift warrants a refresh
                 old = self._by_id.get(meta["session_id"])
-                if old and old.get("ai_keywords"):
-                    meta["ai_keywords"] = old["ai_keywords"]
+                if old:
+                    for k in ("ai_keywords", "ai_enriched"):
+                        if old.get(k) is not None:
+                            meta[k] = old[k]
                 with self._lock:
                     self._cache[path] = {"key": key, "meta": meta}
                 changed = True
@@ -381,6 +422,25 @@ class SessionIndex:
             entry = self._cache.get(meta["path"])
             if entry:
                 entry["meta"]["ai_keywords"] = keywords
+        self._save_cache()
+
+    def set_enrichment(self, session_id, keywords, turns):
+        """Store a fresh keyword pool and stamp the signature (current user-turn
+        count) it was generated at, so drift can be judged against it on later
+        passes."""
+        with self._lock:
+            meta = self._by_id.get(session_id)
+            if not meta:
+                return
+            rec = {"at": time.time(), "turns": turns}
+            targets = [meta]
+            entry = self._cache.get(meta["path"])
+            if entry and entry.get("meta"):
+                targets.append(entry["meta"])
+            for m in targets:
+                if keywords:
+                    m["ai_keywords"] = keywords
+                m["ai_enriched"] = rec
         self._save_cache()
 
 

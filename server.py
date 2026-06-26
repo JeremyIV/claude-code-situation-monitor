@@ -99,6 +99,7 @@ def session_view(meta, active):
         meta.get("git_branch", "") or "", meta.get("slug", "") or "",
         (meta.get("first_prompt") or "")[:400],
         (meta.get("last_prompt") or "")[:300],
+        (meta.get("recap") or "")[:400],
         " ".join(pool),
     ])).lower()[:1800]
     return {
@@ -115,6 +116,7 @@ def session_view(meta, active):
         "activity": info.get("activity") if info else None,
         "first_prompt": (meta.get("first_prompt") or "")[:280],
         "last_prompt": (meta.get("last_prompt") or "")[:200],
+        "recap": (meta.get("recap") or "")[:600] or None,
         "keywords": pool,
         "haystack": haystack,
     }

@@ -294,7 +294,17 @@ function render() {
       const meta = el("div", "metaline");
       if (s.branch && s.branch !== "HEAD") { meta.append(el("span", "branch", "⎇ " + s.branch)); meta.append(el("span", "sep", "·")); }
       meta.append(el("span", null, `${s.messages} repl${s.messages === 1 ? "y" : "ies"}`));
-      if (s.last_prompt) { meta.append(el("span", "sep", "·")); meta.append(el("span", null, "“" + truncate(s.last_prompt, 60) + "”")); }
+      // a compacted session shows its recap (what it's continuing from) in place
+      // of the last prompt — more telling than a post-compact "/continue"
+      if (s.recap) {
+        meta.append(el("span", "sep", "·"));
+        const r = el("span", "recap", "↻ " + truncate(s.recap, 70));
+        r.title = s.recap;
+        meta.append(r);
+      } else if (s.last_prompt) {
+        meta.append(el("span", "sep", "·"));
+        meta.append(el("span", null, "“" + truncate(s.last_prompt, 60) + "”"));
+      }
       tdM.append(meta);
     }
 
